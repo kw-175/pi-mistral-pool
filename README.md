@@ -1,6 +1,14 @@
 # Mistral Pool for Pi
 
-Pi provider ported from MIT-licensed [dsh-mistral-pool 0.5.0](https://github.com/lili-luo/dsh-plugin-bundle/tree/c991f9c7dfc65a1051dff75e0dc045350f1d5bb3/dsh-mistral-pool). Uses the official `vibe-acp` executable. Select `mistral-pool/zai-glm-5-3`, `mistral-pool/zai-glm-5-3-flash`, or `mistral-pool/deepseek-v4-1-flash-1017` in Pi. Run `/reload` after installing the extension or changing the key pool.
+## Upstream project and Pi adaptation
+
+This plugin is based on **lili-luo’s DSH plugin `dsh-mistral-pool` v0.5.0**, released under the MIT License. The port uses the DSH source at commit `c991f9c` as its starting point. [Original DSH plugin at that commit](https://github.com/lili-luo/dsh-plugin-bundle/tree/c991f9c7dfc65a1051dff75e0dc045350f1d5bb3/dsh-mistral-pool)
+
+本插件基于 lili-luo 为 DSH 开发的 **dsh-mistral-pool 0.5.0** 修改而来。Pi 版沿用上游的多账号调度和 Vibe ACP 调用方式，并适配了 Pi 的模型注册、工具调用和会话生命周期。
+
+## Using the Pi provider
+
+The provider uses the official `vibe-acp` executable. Select `mistral-pool/zai-glm-5-3`, `mistral-pool/zai-glm-5-3-flash`, or `mistral-pool/deepseek-v4-1-flash-1017` in Pi. Run `/reload` after installing the extension or changing the key pool.
 
 Install with Pi and have Mistral Vibe's `vibe-acp` executable available on your PATH:
 
