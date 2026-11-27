@@ -1,64 +1,71 @@
 # Mistral Pool for Pi
 
-## Upstream project and Pi adaptation
+如果你的 Mistral 账号已有 Vibe 额度，这个插件可以让你直接在 Pi 中使用它。你在 Pi 里选模型、发送消息、调用工具，插件在本机启动 Mistral 官方的 `vibe-acp`，用你的 Vibe CLI 登录态或指定的 Vibe key 发起请求。可用模型和实际额度由对应的 Mistral 账号决定。
 
-This plugin is based on **lili-luo’s DSH plugin `dsh-mistral-pool` v0.5.0**, released under the MIT License. The port uses the DSH source at commit `c991f9c` as its starting point. [Original DSH plugin at that commit](https://github.com/lili-luo/dsh-plugin-bundle/tree/c991f9c7dfc65a1051dff75e0dc045350f1d5bb3/dsh-mistral-pool)
+如果你有多个账号，可以把它们放进同一个账号池。同一会话优先沿用原账号；如果该账号额度耗尽，插件会将它标记为 `exhausted`。只要请求尚未输出内容，且池中还有可用账号，插件就可以换号重试。
 
-本插件基于 lili-luo 为 DSH 开发的 **dsh-mistral-pool 0.5.0** 修改而来。Pi 版沿用上游的多账号调度和 Vibe ACP 调用方式，并适配了 Pi 的模型注册、工具调用和会话生命周期。
+本插件基于 **lili-luo 为 DSH 开发的 `dsh-mistral-pool` 0.5.0** 修改而来，沿用上游的多账号调度和 Vibe ACP 调用方式，为 Pi 适配了模型注册、工具调用和会话生命周期。上游采用 MIT 许可证，移植起点为提交 `c991f9c`。[DSH 上游源码](https://github.com/lili-luo/dsh-plugin-bundle/tree/c991f9c7dfc65a1051dff75e0dc045350f1d5bb3/dsh-mistral-pool) · [许可证](LICENSE)
 
-## Using the Pi provider
+## 安装与首次调用
 
-The provider uses the official `vibe-acp` executable. Select `mistral-pool/zai-glm-5-3`, `mistral-pool/zai-glm-5-3-flash`, or `mistral-pool/deepseek-v4-1-flash-1017` in Pi. Run `/reload` after installing the extension or changing the key pool.
-
-Install with Pi and have Mistral Vibe's `vibe-acp` executable available on your PATH:
+本机需要安装 Pi 和 Mistral Vibe，并能运行 `vibe-acp`。如果你已经能在 Vibe CLI 中调用模型，可以直接安装插件：
 
 ```sh
 pi install git:github.com/kw-175/pi-mistral-pool
 ```
 
-For multiple accounts set `PI_MISTRAL_POOL_KEY_ENVS` to a comma-separated list of environment variable names containing your Vibe keys before starting Pi. For example, if both variables are already populated:
+1. 打开 Pi，或在已打开的会话中执行 `/reload`。
+2. 输入 `/model`，搜索 `mistral-pool`，选择账号有权使用的模型。
+3. 发送一条简短消息。收到回复后，输入 `/mistral-pool-status` 查看本次使用的账号及 token 计数。
+
+插件注册以下三个模型：
+
+- `mistral-pool/zai-glm-5-3`
+- `mistral-pool/zai-glm-5-3-flash`
+- `mistral-pool/deepseek-v4-1-flash-1017`
+
+## 配置账号
+
+**只使用本机登录态**时，可以直接开始使用。未配置账号池时，插件优先使用环境变量 `MISTRAL_API_KEY`；该变量为空时使用本机 Vibe CLI 登录态。
+
+**添加第二个账号**时，在 `~/.pi/agent/mistral-pool.json` 中保留本机登录项，并为新账号添加单独的 `key`。例如：
+
+```json
+{
+  "keys": [
+    { "id": "vibe-cli-1", "localLogin": true },
+    { "id": "vibe-2", "key": "在本机填入第二个账号的 Vibe key" }
+  ]
+}
+```
+
+`id` 是状态页显示的账号名称。保存后执行 `/reload`，再用 `/mistral-pool-status` 检查账号列表。列表表示插件已读取配置，成功收到模型回复才能验证实际调用。文件内含凭据，在 Linux 或 macOS 上可用 `chmod 600 ~/.pi/agent/mistral-pool.json` 限制读取权限。
+
+**使用环境变量管理多个 key**时，先设置保存密钥的变量，再把变量名传给插件：
 
 ```sh
 PI_MISTRAL_POOL_KEY_ENVS=MISTRAL_PRO_A,MISTRAL_PRO_B pi
 ```
 
-Alternatively the extension reads active Vibe keys, priorities, and weights from `~/.pi/agent/mistral-pool.json`. Set `PI_MISTRAL_POOL_FILE` to override this path. When no override is set and the global file is missing, the legacy path is `~/.dsh/mistral-pool.json`. Running `/reload` in Pi refreshes the account list while preserving live counters and cooldowns for unchanged keys. An empty configured pool returns an error. With no pool configured, it uses `MISTRAL_API_KEY` if present or the local Vibe CLI login (`~/.vibe/.env` / OS keyring). Pool selection, session bindings and exhaustion state are per Pi process. Each new session picks an account; follow-up tool turns keep the same ACP session. Independent Pi processes schedule independently.
+该方式优先于配置文件。使用文件时，可用 `PI_MISTRAL_POOL_FILE` 指定路径；默认先读 Pi 全局账号池文件，缺失时再读取旧版 DSH 路径 `~/.dsh/mistral-pool.json`。
 
-The provider honors Pi's current thinking setting in the main session (defaulting to `max` when unspecified) and always locks subagent sessions to `max` thinking depth regardless of the parent session's current thinking level. ACP usage events populate Pi token counts; Pi's reported cost does not measure subscription balance.
+## 额度、限流与状态
 
-Run the isolated regression from the repo root with `node --test test/concurrency.mjs`. It uses the Pi SDK and a fake ACP peer and requires no account.
+| 遇到的情况 | 插件行为 |
+| --- | --- |
+| 新会话开始 | 优先使用可用账号中 `priority` 最高的一组，再按当前负载和 `weight` 选择账号。后续轮次优先沿用该账号。 |
+| 账号额度耗尽或凭据失效 | 当前账号池停止选择该账号。请求尚未输出时，可以用其他可用账号重试。 |
+| 账号被限流 | 按上游指定的时间冷却；未指定时默认冷却 30 秒。 |
+| 账号无权使用某个模型 | 仅排除该账号与该模型的组合，该账号仍可用于其他获准模型。 |
 
-## Process slots and accounts
+`/mistral-pool-status` 显示当前 Pi 进程内各账号的请求数、token 用量、冷却状态和最近错误。**查询订阅剩余额度，请以 Mistral 账号侧记录为准。** 多个 Pi 进程各自调度、各自计数。
 
-`PI_MISTRAL_POOL_MAX_SESSIONS` sets the number of resident Vibe processes.
-`PI_MISTRAL_POOL_MAX_REQUESTS` sets simultaneous model requests. Each accepts
-a positive integer and defaults to 8. When resident slots are full, a new
-session retires the least recently used idle process. A session with a request
-or pending tool result keeps its process. Pi session shutdown and identifiable
-subagent completion release their own conversation.
+## 并发与开发测试
 
-An explicitly configured missing pool file fails with its path. New conversations
-prefer the highest-priority eligible tier, then the lowest in-flight load per
-unit of weight, with recent bindings breaking ties. Existing eligible bindings
-stay pinned. A model permission denial excludes only that model and account.
-A rate limit cools the account for the reported retry delay or 30 seconds.
-Invalid credentials or exhausted credits exclude the account for this pool's
-lifetime. Before any output, a request can retry on another eligible account.
+`PI_MISTRAL_POOL_MAX_SESSIONS` 和 `PI_MISTRAL_POOL_MAX_REQUESTS` 分别控制常驻 Vibe 进程数和并发请求数，默认均为 8。容量已满时，请求默认等待；设置 `PI_MISTRAL_POOL_QUEUE_TIMEOUT_MS` 可限制本地排队时间。主会话沿用 Pi 的思考深度设置，未指定时默认 `max`；子代理使用 `max`。
 
-Use `/mistral-pool-status` for current limits and per-account IDs, in-flight
-requests, token counts, cooldowns, model exclusions, and the latest failure.
-These counters are process-local. Input tokens include the cached-input subset.
+在已安装 Pi 的环境中，从插件仓库根目录执行回归测试。测试使用模拟 ACP 服务，无需提供真实账号：
 
-For in-memory Pi sessions, the final `agent_settled` event clears a tool call
-still parked after the host run finished. The Pi SDK session-disposal hook also
-retires the matching conversation by its full session ID, including when a
-child inherited the provider without loading its extension handlers. Normal
-tool execution and between-turn waits remain protected.
-
-Slot admission waits until capacity is available by default. Set
-`PI_MISTRAL_POOL_QUEUE_TIMEOUT_MS` to a positive number of milliseconds to
-limit each wait for a resident process or request slot (0 = unlimited).
-Cancellation, session teardown, and pool shutdown wake queued requests.
-`/mistral-pool-status` reports both queue lengths. This setting applies to
-local slot admission; inference, conversation locks and upstream limits retain
-their own timeouts.
+```sh
+node --test test/concurrency.mjs
+```
