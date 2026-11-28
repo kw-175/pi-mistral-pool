@@ -20,6 +20,7 @@ let turnCount = 0
 let cumPrompt = 0
 let cumOutput = 0
 let cumCached = 0
+let lastPromptWasAlwaysEmpty = false
 const sessionId = 'fake-vibe-session-1'
 
 
@@ -110,6 +111,30 @@ async function handlePrompt(rpcId, params) {
     : ''
 
   const model = /active_model\s*=\s*"([^"]+)"/.exec(configToml)?.[1]
+  if (apiKey.includes('crashleak')) {
+    process.stderr.write(`fatal panic authenticating MISTRAL_API_KEY=${apiKey}\n`)
+    process.exit(1)
+  }
+  if (apiKey.includes('leaksecret')) {
+    send({ id: rpcId, error: { code: -31002, message: `HTTP 401: invalid API key ${apiKey}` } })
+    return
+  }
+  if (apiKey.includes('huge429')) {
+    send({ id: rpcId, error: { code: -31001, message: 'HTTP 429: retry-after: 999999999999999' } })
+    return
+  }
+  if (apiKey.includes('zeroempty')) {
+    send({ id: rpcId, result: { stopReason: 'end_turn' } })
+    return
+  }
+  if (apiKey.includes('disconnect')) {
+    send({ id: rpcId, error: { code: -32603, message: 'Server disconnected without sending a response.' } })
+    return
+  }
+  if (apiKey.includes('tempunavail')) {
+    send({ id: rpcId, error: { code: -32603, message: 'Model zai-glm-5-3 is temporarily unavailable' } })
+    return
+  }
   if ((apiKey.includes('denied') && model === 'zai-glm-5-3') || apiKey.includes('limited') || apiKey.includes('invalid')) {
     const message = apiKey.includes('limited') ? 'HTTP 429: retry-after: 1' :
       apiKey.includes('invalid') ? 'HTTP 401: invalid API key' : 'HTTP 403: model access denied'
@@ -160,6 +185,47 @@ async function handlePrompt(rpcId, params) {
       cumPrompt += 10
       cumOutput += 5
       send({ id: rpcId, result: { stopReason: 'end_turn', usage: { inputTokens: cumPrompt, outputTokens: cumOutput } } })
+      return
+    }
+
+    if (text.includes('TRIGGER_THOUGHT_CUTOFF_ONCE') || text.includes('TRIGGER_THOUGHT_ONLY_ALWAYS') || (turnCount > 1 && lastPromptWasAlwaysEmpty)) {
+      if (text.includes('TRIGGER_THOUGHT_ONLY_ALWAYS')) lastPromptWasAlwaysEmpty = true
+      sendNotify('session/update', {
+        sessionId,
+        update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'cutoff mid-thought...' } },
+      })
+      cumPrompt += 50
+      cumOutput += 12
+      send({ id: rpcId, result: { stopReason: 'end_turn', usage: { inputTokens: cumPrompt, outputTokens: cumOutput } } })
+      return
+    }
+
+    if (text.includes('TRIGGER_MIDSTREAM_402')) {
+      sendNotify('session/update', {
+        sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partial-before-402' } },
+      })
+      await new Promise((r) => setTimeout(r, 20))
+      send({ id: rpcId, error: { code: -32603, message: 'HTTP 402: monthly allowance reached' } })
+      return
+    }
+
+    if (text.includes('TRIGGER_STRAY_STDOUT')) {
+      stdout.write('WARNING: stray non-json banner on child stdout\n')
+    }
+
+    if (text.includes('TRIGGER_NEVER_FINISH')) {
+      sendNotify('session/update', {
+        sessionId,
+        update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'wedged...' } },
+      })
+      await new Promise((resolve) => {
+        const check = setInterval(() => {
+          if (cancelled) { clearInterval(check); resolve() }
+        }, 25)
+        check.unref?.()
+      })
+      send({ id: rpcId, result: { stopReason: 'cancelled' } })
       return
     }
 
