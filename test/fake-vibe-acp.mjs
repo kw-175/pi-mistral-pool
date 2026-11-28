@@ -7,7 +7,7 @@
  * cancellation, cumulative `usage_update`, and `402` key failover.
  */
 
-import { existsSync, readFileSync, appendFileSync } from 'node:fs'
+import { existsSync, readFileSync, appendFileSync, writeFileSync, mkdirSync } from 'node:fs'
 import { join, dirname, sep } from 'node:path'
 const stdin = process.stdin
 const stdout = process.stdout
@@ -21,7 +21,14 @@ let cumPrompt = 0
 let cumOutput = 0
 let cumCached = 0
 let lastPromptWasAlwaysEmpty = false
-const sessionId = 'fake-vibe-session-1'
+let sessionId = 'fake-vibe-session-1'
+// With `[session_logging] save_dir`, sessions persist there and `session/load` resumes them.
+let resumed = false
+function sessionStore() {
+  const vibeHome = process.env.VIBE_HOME || ''
+  const cfg = vibeHome && existsSync(join(vibeHome, 'config.toml')) ? readFileSync(join(vibeHome, 'config.toml'), 'utf8') : ''
+  return /^enabled = true\nsave_dir = "([^"]+)"/m.exec(cfg)?.[1] ?? ''
+}
 
 
 // Test-observability additions (used only by opt-in triggers; default behavior unchanged):
@@ -327,6 +334,10 @@ async function handlePrompt(rpcId, params) {
         res = await mcpPost('tools/call', { name: 'pi_await_result', arguments: { call_id: relayMatch[1] } })
         txt = res?.content?.[0]?.text ?? ''
       }
+      if (cancelled) {
+        send({ id: rpcId, result: { stopReason: 'cancelled', usage: { inputTokens: cumPrompt, outputTokens: cumOutput, cachedReadTokens: cumCached } } })
+        return
+      }
       if (txt.includes('TRIGGER_POST_TOOL_402')) {
         send({ id: rpcId, error: { code: -32603, message: 'HTTP 402: monthly allowance reached' } })
         return
@@ -371,7 +382,7 @@ async function handlePrompt(rpcId, params) {
         sessionUpdate: 'agent_message_chunk',
         content: {
           type: 'text',
-          text: `ok:turn=${turnCount}:key=${apiKey.slice(-4)}:model=${activeModel}:has_ctx=${text.includes('<pi_context>')}:body=${text.split('\n').pop()}${text.includes('ECHO_TOOLS') ? `:tools=[${startupTools.join(',')}]` : ''}${text.includes('ECHO_PROMPT') ? `:srv=${mcpConfig?.name ?? 'none'}:agent=${/default_agent\s*=\s*"([^"]+)"/.exec(configToml)?.[1] ?? ''}:effort=${activeEffort}:has_pic=${text.includes('</picture>')}:has_dsh=${/DeepSeek Harness|<dsh_|\[DSH_RELAY\]|dsh_await_result/i.test(text + configToml)}` : ''}`,
+          text: `ok:turn=${turnCount}:key=${apiKey.slice(-4)}:model=${activeModel}:has_ctx=${text.includes('<pi_context>')}:body=${text.split('\n').pop()}${resumed ? ':resumed=1' : ''}${text.includes('these are the actual results') ? `:late=[${[...text.matchAll(/<history_result id="([^"]+)"[^>]*>\n([^\n]*)/g)].map((m) => m[2]).join(',')}]` : ''}${text.includes('ECHO_TOOLS') ? `:tools=[${startupTools.join(',')}]` : ''}${text.includes('ECHO_PROMPT') ? `:srv=${mcpConfig?.name ?? 'none'}:agent=${/default_agent\s*=\s*"([^"]+)"/.exec(configToml)?.[1] ?? ''}:effort=${activeEffort}:has_pic=${text.includes('</picture>')}:has_dsh=${/DeepSeek Harness|<dsh_|\[DSH_RELAY\]|dsh_await_result/i.test(text + configToml)}` : ''}`,
         },
       },
     })
@@ -385,6 +396,8 @@ async function handlePrompt(rpcId, params) {
   } finally {
     logInference('end')
     activePrompt = null
+    const store = sessionStore()
+    if (store) writeFileSync(join(store, sessionId + '.fake'), JSON.stringify({ cumPrompt, cumOutput, cumCached }))
   }
 }
 
@@ -417,8 +430,31 @@ async function onMessage(msg) {
         },
       })
       break
+    case 'session/load': {
+      const store = sessionStore()
+      const sid = String(msg.params?.sessionId ?? '')
+      if (!store || !existsSync(join(store, sid + '.fake')) || (process.env.MISTRAL_API_KEY || '').includes('loadfail')) {
+        send({ id, error: { code: -32602, message: 'Session not found: ' + sid } })
+        break
+      }
+      sessionId = sid
+      resumed = true
+      const saved = JSON.parse(readFileSync(join(store, sid + '.fake'), 'utf8'))
+      cumPrompt = saved.cumPrompt; cumOutput = saved.cumOutput; cumCached = saved.cumCached
+      mcpConfig = msg.params?.mcpServers?.[0] ?? null
+      // Real Vibe replays the transcript and its cumulative usage before answering.
+      sendNotify('session/update', { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'REPLAYED-HISTORY' } } })
+      sendNotify('session/update', { sessionId, update: { sessionUpdate: 'usage_update', used: 1, size: 1048576, _meta: { promptTokens: cumPrompt, completionTokens: cumOutput, cachedTokens: cumCached } } })
+      send({ id, result: { modes: { currentModeId: 'pi-bridge', availableModes: [] }, configOptions: [] } })
+      break
+    }
     case 'session/new': {
       mcpConfig = msg.params?.mcpServers?.[0] ?? null
+      if (sessionStore()) {
+        mkdirSync(sessionStore(), { recursive: true })
+        sessionId = 'fake-vibe-' + process.pid + '-' + Date.now()
+        writeFileSync(join(sessionStore(), sessionId + '.fake'), JSON.stringify({ cumPrompt: 0, cumOutput: 0, cumCached: 0 }))
+      }
       send({
         id,
         result: {

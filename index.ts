@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
 import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools, registerSessionResourceCleanup } from '@earendil-works/pi-ai'
-import { readFirstLineSessionId, resolveModelSpec } from './lib/acp-runtime.js'
+import { piContextWindow, readFirstLineSessionId, resolveModelSpec } from './lib/acp-runtime.js'
 import { wireExtensionLifecycle } from './lib/lifecycle.js'
 import { acquirePool } from './lib/pool.js'
 import { streamModel } from './lib/stream.js'
@@ -15,7 +15,7 @@ export default function (pi: ExtensionAPI) {
   const sdk = { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools }
   const models = ['zai-glm-5-3', 'zai-glm-5-3-flash', 'deepseek-v4-1-flash-1017'].map(id => {
     const spec = resolveModelSpec(id)
-    return { id, name: spec.displayName, reasoning: true, contextWindow: spec.maxContextLength,
+    return { id, name: spec.displayName, reasoning: true, contextWindow: piContextWindow(spec),
       input: spec.supportsImages ? ['text', 'image'] as ('text' | 'image')[] : ['text'] as 'text'[],
       maxTokens: id.startsWith('deepseek') ? 128000 : 131072,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
