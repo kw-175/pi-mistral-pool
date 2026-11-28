@@ -6,9 +6,85 @@
 
 本插件基于 **lili-luo 为 DSH 开发的 `dsh-mistral-pool` 0.5.0** 修改而来，沿用上游的多账号调度和 Vibe ACP 调用方式，为 Pi 适配了模型注册、工具调用和会话生命周期。上游采用 MIT 许可证，移植起点为提交 `c991f9c`。[DSH 上游源码](https://github.com/lili-luo/dsh-plugin-bundle/tree/c991f9c7dfc65a1051dff75e0dc045350f1d5bb3/dsh-mistral-pool) · [许可证](LICENSE)
 
+## 前置条件
+
+插件本身**不直接调用** Mistral API：它在本机拉起官方的 `vibe-acp` 子进程，由子进程用你的账号发起请求。所以「Pi 里能用模型」= 「本机 `vibe-acp` 跑得起来」+ 「至少一个账号有 Vibe 额度」。下面四件事缺一不可：
+
+| 依赖 | 作用 | 检查方式 |
+| --- | --- | --- |
+| Pi 1.x | 宿主，插件以 Pi 扩展形式加载（1.7.0 实测） | `pi --version` |
+| `mistral-vibe`（含 `vibe-acp`） | 真正发起请求的进程 | `vibe-acp --version` |
+| 一个可用账号 | 额度来源：本机登录态或 API key | `vibe -p "hi"` 能回复 |
+| 出网能力 | 子进程直连 `api.mistral.ai` | 公司网络需要配代理 |
+
+### 1. 安装 Vibe（`vibe` 和 `vibe-acp`）
+
+`vibe-acp` 不是单独的软件包，它随 **`mistral-vibe`** 一起安装。推荐用 [uv](https://docs.astral.sh/uv/)：
+
+```sh
+uv tool install mistral-vibe
+```
+
+实测版本 `mistral-vibe 3.1.5`，一次安装提供三个可执行文件：
+
+- `vibe` —— 交互式 CLI，用来登录和自检；
+- `vibe-acp` —— **插件实际调用的就是这个**；
+- `vibe-app-server` —— 插件不使用。
+
+装完验证：
+
+```sh
+vibe --version       # vibe 3.1.5
+vibe-acp --version   # vibe-acp 3.1.5
+```
+
+**插件去哪里找 `vibe-acp`**（按顺序取第一个存在的文件）：
+
+- Linux / macOS：`~/.local/bin/vibe-acp` → `/opt/homebrew/bin/vibe-acp` → `/usr/local/bin/vibe-acp` → `~/.cargo/bin/vibe-acp` → 扫 `PATH`；
+- Windows：只找 `vibe-acp.exe`（`~/.local/bin` → `~/.cargo/bin` → `PATH`）。**`.cmd` / `.bat` 不会被采纳** —— Node 不允许不带 shell 直接启动批处理，所以 uv 装的 `vibe-acp.cmd` 在 Windows 上不可用。这种环境建议直接在 WSL 里跑 Pi。
+
+装在别处就用 `PI_MISTRAL_POOL_ACP=/绝对路径/vibe-acp` 指定。找不到时插件报 `未找到本机 vibe-acp 可执行文件…`，归类 `CONFIG`，**不会**污染账号池状态。
+
+### 2. 准备一个可用账号
+
+两种凭据任选其一，也可以混用（同一个池里 `localLogin` 和 `key` 可以并存）。
+
+**A. 本机 Vibe 登录态（最省事）**
+
+```sh
+vibe --setup         # 按提示设置 API key；也可以直接进 vibe 交互式登录
+vibe -p "hi"         # 能拿到回复，说明登录态可用
+```
+
+走 `localLogin` 时，插件会给子进程传 `DBUS_SESSION_BUS_ADDRESS` / `XDG_RUNTIME_DIR` / `VIBE_CLI_OIDC_ENABLED`，并复制 `~/.vibe/.env`（存在时）到该 runner 的私有 `VIBE_HOME`，靠系统钥匙串取登录态。**所以在没有桌面会话的容器、纯 SSH 终端里，登录态通常拿不到**——这类环境请改用下面的 key。
+
+**B. Vibe API key**
+
+单个账号：`export MISTRAL_API_KEY=mstrl_...`，或写进 `~/.pi/agent/mistral-pool.json`。多个账号：用 `PI_MISTRAL_POOL_KEY_ENVS`（见下文「配置账号」）。
+
+### 3. 网络与代理
+
+子进程直接连 `https://api.mistral.ai`（可用 `PI_MISTRAL_POOL_UPSTREAM` 换成自建网关）。`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` 会透传给子进程，其中回环地址会自动加进 `NO_PROXY`（否则本地 MCP 桥会被代理劫持）。没有出网能力时的表现是 `TRANSPORT` 失败（冷却 5 秒后换号重试），不是鉴权错误。
+
+### 4. 磁盘与权限
+
+- `~/.pi/agent/`（可选，放账号池文件；建议 `chmod 600`）；
+- `$TMPDIR` 下每个 runner 一个私有 `VIBE_HOME`（通常 1 MB 以内，含插件缓存），Pi 正常退出时删除；
+- `~/.cache/pi-mistral-pool/pids/` 存进程记录，用于崩溃后清理孤儿进程。
+
+## 快速自检
+
+装完先跑这三行，都通过再装插件：
+
+```sh
+pi --version          # 1.x
+vibe-acp --version    # 3.x
+vibe -p "hi"          # 用的是 key 而不是登录态时，这步可以跳过
+```
+
 ## 安装与首次调用
 
-本机需要安装 Pi 和 Mistral Vibe，并能运行 `vibe-acp`。如果你已经能在 Vibe CLI 中调用模型，可以直接安装插件：
+确认上面的自检全部通过后，安装插件：
 
 ```sh
 pi install git:github.com/kw-175/pi-mistral-pool
@@ -115,6 +191,17 @@ capacity = min(max(8, 账号数 × 3), memCap)
 | `PI_MISTRAL_POOL_CACHE_DIR` | PID 记录目录，默认 `~/.cache/pi-mistral-pool` |
 
 主会话沿用 Pi 的思考深度设置，未指定时默认 `max`；子代理一律使用 `max`。
+
+## 常见问题
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| `/model` 里找不到 `mistral-pool` | 扩展未加载，或项目未被信任 | 重启 Pi 或 `/reload`；确认 `pi install` 已生效 |
+| `未找到本机 vibe-acp 可执行文件` | 没装 `mistral-vibe`，或不在搜索路径 | `uv tool install mistral-vibe`，或设 `PI_MISTRAL_POOL_ACP` |
+| `NO_ACCOUNT` | 所有账号都在冷却，或凭据全部失效 | 看 `/mistral-pool-status` 的 `cooldownUntil`；AUTH / QUOTA 会自己恢复（15 / 30 分钟） |
+| 状态里一直是 `auth_failed` | 登录态失效（无头机器常见） | 改用 API key，或重新 `vibe --setup` |
+| 回复很慢但不报错 | 池已满，请求在排队（默认无上限） | 设 `PI_MISTRAL_POOL_QUEUE_TIMEOUT_MS`，或调大 `PI_MISTRAL_POOL_MAX_SESSIONS` |
+| 第一个 token 很慢 | 冷启动要 spawn `vibe-acp` 并 initialize | 正常；后续轮次复用同一进程（空闲 8 分钟才回收） |
 
 ## 开发测试
 
